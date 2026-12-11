@@ -1,0 +1,105 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Conversor de Migração</title><style>body{font:16px system-ui,sans-serif;background:#f3f4f6;color:#17202c;margin:0}main{max-width:980px;margin:auto;padding:24px}h1{font-size:26px;margin:0 0 16px}.card{background:white;border:1px solid #d6dae0;border-radius:12px;padding:20px}.card h3{margin-top:0}.uploadgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.uploadgrid label,.uploadgrid input{display:block}.uploadgrid input{box-sizing:border-box;width:100%;margin:8px 0;padding:8px;border:1px solid #c5cbd4;border-radius:6px}.primary{background:#bd1019;color:white;font:inherit;font-weight:650;border:0;border-radius:7px;padding:9px 14px;cursor:pointer}.primary:disabled{opacity:.55;cursor:not-allowed}.muted{color:#425267}.err{color:#a90d1b}.ok{color:#12613a}p{overflow-wrap:anywhere}button:focus-visible,input:focus-visible{outline:2px solid #1451a0;outline-offset:3px}@media(max-width:620px){main{padding:14px}.uploadgrid{grid-template-columns:1fr}}</style><main><h1>Conversor de Migração</h1><div class="card"><h3>Preparar bases para publicação</h3><p class="muted">Use a primeira aba, com cidades na coluna A e datas na primeira linha. Cada arquivo deve conter um único mês. A conversão funciona localmente, sem enviar a planilha e sem precisar do GitHub Pages.</p><div class="uploadgrid"><div><label for="fileG"><b>Geradas</b></label><input id="fileG" type="file" accept=".xlsx"><button style="margin-top:8px" class="primary" type="button" id="convertG" disabled>Converter e baixar JSON</button><p class="muted" id="statusG" role="status"></p></div><div><label for="fileE"><b>Executadas</b></label><input id="fileE" type="file" accept=".xlsx"><button style="margin-top:8px" class="primary" type="button" id="convertE" disabled>Converter e baixar JSON</button><p class="muted" id="statusE" role="status"></p></div></div><p class="muted">Depois de baixar os dois JSONs do mesmo mês, anexe o par manualmente na mesma release do GitHub. Exemplo: <code>Geradas-26-12.json</code> e <code>Executadas-26-12.json</code>.</p></div></main><script>const $=id=>document.getElementById(id);
+function validISO(d){
+  if(!/^20\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(d))return false;
+  const t=new Date(d+'T00:00:00Z');return !isNaN(t)&&t.toISOString().slice(0,10)===d;
+}
+const convertTypes=[['G','Geradas'],['E','Executadas']];let converting=false;
+function syncConvert(){for(const [id] of convertTypes){const f=$('file'+id);f.disabled=converting;$('convert'+id).disabled=converting||!f.files.length;}}
+async function runConverter(file,kind){
+ if(!/\.xlsx$/i.test(file.name))throw Error('Selecione uma planilha .xlsx.');
+ if(typeof DecompressionStream!=='function')throw Error('Abra este HTML em uma vers\u00e3o atual do Edge ou Chrome.');
+ const bad=()=>Error('O arquivo n\u00e3o \u00e9 um XLSX v\u00e1lido ou est\u00e1 protegido. Abra no Excel e salve uma c\u00f3pia .xlsx sem senha.');
+ const decoder=new TextDecoder(), max=96*1024*1024;
+ const bytes=async(a,b)=>new Uint8Array(await file.slice(a,b).arrayBuffer());
+ const view=u=>new DataView(u.buffer,u.byteOffset,u.byteLength);
+ const tail=await bytes(Math.max(0,file.size-65557),file.size), tv=view(tail);
+ let end=tail.length-22;
+ for(;end>=0;end--)if(tv.getUint32(end,true)===0x06054b50&&end+22+tv.getUint16(end+20,true)===tail.length)break;
+ if(end<0||tv.getUint16(end+4,true)||tv.getUint16(end+6,true))throw bad();
+ const count=tv.getUint16(end+10,true), size=tv.getUint32(end+12,true), start=tv.getUint32(end+16,true);
+ if(count===65535||size>16*1024*1024||start+size>file.size)throw Error('Estrutura ZIP muito grande ou incompat\u00edvel. Salve uma planilha mensal menor.');
+ const directory=await bytes(start,start+size),dv=view(directory),entries=new Map();
+ for(let i=0,p=0;i<count;i++){
+  if(p+46>size||dv.getUint32(p,true)!==0x02014b50)throw bad();
+  const n=dv.getUint16(p+28,true),x=dv.getUint16(p+30,true),c=dv.getUint16(p+32,true);
+  if(p+46+n+x+c>size)throw bad();
+  entries.set(decoder.decode(directory.subarray(p+46,p+46+n)),{flag:dv.getUint16(p+8,true),method:dv.getUint16(p+10,true),packed:dv.getUint32(p+20,true),len:dv.getUint32(p+24,true),offset:dv.getUint32(p+42,true)});p+=46+n+x+c;
+ }
+ async function xml(path){
+  const e=entries.get(path);if(!e||e.flag&1)throw bad();
+  if(e.len>max||e.packed>max)throw Error('A aba ou a tabela de textos excede 96 MB no XLSX. Reduza a planilha mensal.');
+  const h=await bytes(e.offset,e.offset+30);if(h.length!==30||view(h).getUint32(0,true)!==0x04034b50)throw bad();
+  const v=view(h),a=e.offset+30+v.getUint16(26,true)+v.getUint16(28,true);
+  if(a+e.packed>file.size||![0,8].includes(e.method))throw bad();
+  let stream=file.slice(a,a+e.packed).stream();if(e.method===8)stream=stream.pipeThrough(new DecompressionStream('deflate-raw'));
+  const reader=stream.getReader();let text='',total=0;
+  try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>e.len||total>max){await reader.cancel();throw bad();}text+=decoder.decode(value,{stream:true});}text+=decoder.decode();}catch(e){throw bad();}
+  if(total!==e.len||/<!DOCTYPE|<!ENTITY/i.test(text))throw bad();
+  const doc=new DOMParser().parseFromString(text,'application/xml');if(doc.getElementsByTagNameNS('*','parsererror').length)throw bad();return doc;
+ }
+ const all=(n,k)=>n.getElementsByTagNameNS('*',k),first=(n,k)=>all(n,k)[0];
+ const pathOf=(base,target)=>{
+  if(!target||target.includes('\\')||target.includes(':'))throw bad();
+  const parts=target.startsWith('/')?[]:base.split('/').slice(0,-1);
+  for(const p of target.split('/')){if(!p||p==='.')continue;if(p==='..'){if(!parts.length)throw bad();parts.pop();}else parts.push(p);}return parts.join('/');
+ };
+ const root=await xml('_rels/.rels'), bookRel=Array.from(all(root,'Relationship')).find(r=>r.getAttribute('Type')?.endsWith('/officeDocument')&&r.getAttribute('TargetMode')!=='External');
+ const bookPath=pathOf('',bookRel?.getAttribute('Target')), book=await xml(bookPath);
+ const tab=first(book,'sheet');if(!tab)throw Error('N\u00e3o encontrei abas na planilha.');
+ const tabId=Array.from(tab.attributes).find(a=>a.localName==='id')?.value;
+ const relPath=bookPath.replace(/(^|\/)([^/]+)$/,'$1_rels/$2.rels');
+ const rels=Array.from(all(await xml(relPath),'Relationship')).filter(r=>r.getAttribute('TargetMode')!=='External');
+ const tabRel=rels.find(r=>r.getAttribute('Id')===tabId&&r.getAttribute('Type')?.endsWith('/worksheet'));
+ if(!tabRel)throw Error('A primeira aba n\u00e3o \u00e9 uma planilha de dados.');
+ const rich=n=>Array.from(all(n,'t')).filter(t=>t.parentElement?.localName!=='rPh').map(t=>t.textContent).join('');
+ const sharedRel=rels.find(r=>r.getAttribute('Type')?.endsWith('/sharedStrings'));
+ const shared=sharedRel?Array.from(all(await xml(pathOf(bookPath,sharedRel.getAttribute('Target'))),'si'),rich):[];
+ const sheet=await xml(pathOf(bookPath,tabRel.getAttribute('Target'))), rows=all(first(sheet,'sheetData')||sheet,'row');
+ const date1904=/^(1|true)$/.test(first(book,'workbookPr')?.getAttribute('date1904')||'');
+ const cellValue=c=>{
+  const t=c.getAttribute('t'),v=first(c,'v')?.textContent;
+  if(t==='inlineStr')return rich(c);
+  if(t==='e'||t==='b'||((v==null||v==='')&&first(c,'f')))throw Error('C\u00e9lula '+(c.getAttribute('r')||'')+' cont\u00e9m erro, valor l\u00f3gico ou f\u00f3rmula sem resultado salvo.');
+  if(t==='s'){if(v==null||!Object.hasOwn(shared,v))throw bad();return shared[v];}
+  if(t==='d')return v?.slice(0,10);
+  return v==null||v===''?null:t==='str'?v:Number(v);
+ };
+ function iso(v){
+  if(typeof v==='number'&&Number.isFinite(v)&&v>30000&&v<100000){const d=new Date(Date.UTC(date1904?1904:1899,date1904?0:11,date1904?1:30)+Math.floor(v)*86400000).toISOString().slice(0,10);return validISO(d)?d:'';}
+  const t=String(v??'').trim(),m=t.match(/^(\d{1,2})\/(\d{1,2})\/(20\d{2})$/);
+  const d=m?`${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`:t;
+  if(validISO(d))return d;if(m||/^\d{4}-\d{2}-\d{2}$/.test(d))throw Error('Data inv\u00e1lida no cabe\u00e7alho: '+t);return '';
+ }
+ function cells(row){const out=new Map();let col=0;for(const c of row.children){if(c.localName!=='c')continue;const r=c.getAttribute('r')?.match(/^([A-Z]+)\d+$/);if(r)col=[...r[1]].reduce((n,k)=>n*26+k.charCodeAt(0)-64,0);else col++;out.set(col,c);}return out;}
+ if(rows.length<2||!['1',null].includes(rows[0].getAttribute('r')))throw Error('Use datas na primeira linha e cidades na coluna A da primeira aba.');
+ const dates=new Map();for(const [col,c] of cells(rows[0]))if(col>1){const d=iso(cellValue(c));if(d)dates.set(col,d);}
+ if(!dates.size)throw Error('N\u00e3o encontrei datas na primeira linha, a partir da coluna B.');
+ if(new Set(dates.values()).size!==dates.size)throw Error('H\u00e1 datas repetidas no cabe\u00e7alho. Deixe apenas uma coluna por dia.');
+ const months=new Set(Array.from(dates.values(),d=>d.slice(0,7)));if(months.size!==1)throw Error('H\u00e1 mais de um m\u00eas no cabe\u00e7alho. Separe a planilha por m\u00eas.');
+ const month=months.values().next().value,cities=Object.create(null);
+ for(let i=1;i<rows.length;i++){
+  if(i%200===0)await new Promise(r=>setTimeout(r,0));
+  const row=cells(rows[i]),name=row.get(1),city=String(name?cellValue(name)??'':'').trim();
+  if(!city||/^total(?:\s+geral)?$/i.test(city))continue;
+  const days=cities[city]??(cities[city]=Object.create(null));
+  for(const [col,d] of dates){const c=row.get(col);if(!c)continue;const raw=cellValue(c);if(raw==null||String(raw).trim()==='')continue;
+   const n=Number(raw),sum=(days[d]||0)+n;if(!Number.isSafeInteger(n)||n<0||!Number.isSafeInteger(sum))throw Error('Volume inv\u00e1lido em '+(c.getAttribute('r')||d)+', cidade '+city+'.');if(n)days[d]=sum;
+  }
+ }
+ const firstCity=cities[Object.keys(cities)[0]];if(!firstCity)throw Error('N\u00e3o encontrei cidades na coluna A.');
+ for(const d of dates.values())if(!Object.hasOwn(firstCity,d))firstCity[d]=0;
+ return {month,blob:new Blob([JSON.stringify({schema:1,kind,month,cities})],{type:'application/json'})};
+}
+for(const [id,kind] of convertTypes){const input=$('file'+id),status=$('status'+id);
+ input.addEventListener('change',()=>{status.textContent='';syncConvert();});
+ $('convert'+id).addEventListener('click',async()=>{const file=input.files[0];if(!file||converting)return;
+  converting=true;syncConvert();status.className='muted';status.textContent='Convertendo...';
+  try{const {month,blob}=await runConverter(file,kind),name=kind+'-'+month.slice(2)+'.json';
+   const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;
+   try{document.body.append(a);a.click();}finally{a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);}
+   input.value='';status.className='ok';status.textContent='Download solicitado: '+name+'. Confira na pasta de downloads.';
+  }catch(e){status.className='err';status.textContent=e.message;}
+  finally{converting=false;syncConvert();}
+ });
+}
+</script></html>
