@@ -1,0 +1,104 @@
+name: Publicar painel de migracao
+on:
+  push:
+    branches: [main]
+    paths: [index.html, .github/workflows/publicar-painel.yml]
+  release:
+    types: [published, edited, unpublished, deleted]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  atualizar:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Acionar publicacao na branch principal
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run publicar-painel.yml --repo "$GITHUB_REPOSITORY" --ref main
+  build:
+    if: github.event_name != 'release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - name: Importar pares mensais dos Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p site/dados-releases
+          cp index.html site/index.html
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from datetime import date
+          from pathlib import Path
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          out = Path('site/dados-releases')
+          releases = json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/releases?per_page=100']))
+          releases = sorted((r for page in releases for r in page if not r['draft'] and not r['prerelease'] and r['published_at']), key=lambda r: (r['published_at'], r['id']), reverse=True)
+          pattern = re.compile(r'(Geradas|Executadas)-(\d{2}-(?:0[1-9]|1[0-2]))\.json')
+          months = set()
+
+          def validate(path, kind, month):
+              p = json.loads(path.read_bytes())
+              if type(p) is not dict or type(p.get('schema')) is not int or p['schema'] != 1 or p.get('kind') != kind or p.get('month') != month:
+                  raise ValueError(f'Formato ou mes incorreto: {path.name}')
+              cities = p.get('cities')
+              if type(cities) is not dict or not cities:
+                  raise ValueError(f'Sem cidades: {path.name}')
+              dates = 0
+              for city, days in cities.items():
+                  if not city.strip() or type(days) is not dict:
+                      raise ValueError(f'Cidade invalida: {path.name}')
+                  for d, n in days.items():
+                      if not d.startswith(month + '-') or date.fromisoformat(d).isoformat() != d or type(n) is not int or not 0 <= n <= 9007199254740991:
+                          raise ValueError(f'Data ou volume invalido: {path.name}')
+                      dates += 1
+              if not dates:
+                  raise ValueError(f'Sem datas: {path.name}')
+
+          for r in releases:
+              assets = {a['name']: a['id'] for a in r['assets'] if a['state'] == 'uploaded'}
+              suffixes = {m[2] for name in assets if (m := pattern.fullmatch(name))}
+              for suffix in sorted(suffixes):
+                  month = '20' + suffix
+                  if month in months:
+                      continue
+                  pair = [(kind, f'{kind}-{suffix}.json') for kind in ('Geradas', 'Executadas')]
+                  if any(name not in assets for _, name in pair):
+                      print(f'Par incompleto ignorado: {month}')
+                      continue
+                  for kind, name in pair:
+                      path = out / name
+                      with path.open('wb') as f:
+                          subprocess.run(['gh', 'api', '-H', 'Accept: application/octet-stream', f"repos/{repo}/releases/assets/{assets[name]}"], stdout=f, check=True)
+                      validate(path, kind, month)
+                  months.add(month)
+                  print(f'Par importado: {month}')
+          (out / 'manifest.json').write_text(json.dumps({'schema': 1, 'months': sorted(months)}), encoding='utf-8')
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: migracao-pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
